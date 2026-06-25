@@ -1,0 +1,85 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    name: Build and Push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}   # automatic, no setup needed
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-          # tag with git commit SHA
+            type=raw,value=latest         # always update latest tag
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha      # cache layers between runs — faster builds
+          cache-to: type=gha,mode=max
+
+  test:
+    name: Smoke Test
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name != 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pull and run image
+        run: |
+          docker pull ghcr.io/${{ github.repository }}:latest
+          docker run -d -p 8000:8000 --name fraud-test ghcr.io/${{ github.repository }}:latest
+          sleep 10   # wait for model to load
+
+      - name: Health check
+        run: |
+          curl -sf http://localhost:8000/health
+
+      - name: Inference test
+        run: |
+          curl -sf -X POST http://localhost:8000/v1/inference \
+            -H "Content-Type: application/json" \
+            -d '{
+              "bid_id": "test-001",
+              "user_ip": "1.2.3.4",
+              "user_agent": "Mozilla/5.0",
+              "domain": "news.com",
+              "bid_price": 1.5
+            }' | jq .
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f fraud-test
